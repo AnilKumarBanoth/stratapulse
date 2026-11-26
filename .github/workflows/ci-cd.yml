@@ -1,0 +1,128 @@
+name: StrataPulse CI/CD Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  backend-ci:
+    name: Backend Typecheck, Test & Security Audit
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: stratapulse
+          POSTGRES_PASSWORD: stratapulse_ci_password
+          POSTGRES_DB: stratapulse
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgresql://stratapulse:stratapulse_ci_password@localhost:5432/stratapulse?schema=public
+      JWT_SECRET: ci-only-jwt-secret-must-be-at-least-32-characters
+      JWT_REFRESH_SECRET: ci-only-refresh-secret-must-be-32-characters
+      NODE_ENV: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: npm ci
+
+      - name: Generate Prisma client and deploy migrations
+        working-directory: backend
+        run: |
+          npx prisma generate
+          npx prisma migrate deploy
+          npx tsx prisma/seed.ts
+
+      - name: Typecheck & Build
+        working-directory: backend
+        run: |
+          npm run typecheck
+          npm run build
+
+      - name: Run Vitest API & Security Suite
+        working-directory: backend
+        run: npm test
+
+      - name: Audit production dependencies
+        working-directory: backend
+        run: npm audit --omit=dev --audit-level=high
+
+  frontend-ci:
+    name: Frontend Typecheck, Build & Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Typecheck & Build Next.js
+        working-directory: frontend
+        env:
+          NEXT_PUBLIC_API_URL: http://localhost:4000/api/v1
+        run: |
+          npm run typecheck
+          npm run build
+
+      - name: Audit production dependencies
+        working-directory: frontend
+        run: npm audit --omit=dev --audit-level=high
+
+  terraform-validate:
+    name: Validate Terraform IaC
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+      - name: Terraform Format & Validate
+        working-directory: infra/terraform
+        run: |
+          terraform init -backend=false
+          terraform fmt -check
+          terraform validate
+
+  docker-deploy:
+    name: Build & Push Images to Amazon ECR (main)
+    needs: [backend-ci, frontend-ci, terraform-validate]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure AWS Credentials via OIDC
+        if: vars.AWS_DEPLOY_ROLE_ARN != ''
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
+
+      - name: Build Docker images
+        run: |
+          docker build -t stratapulse-backend:${{ github.sha }} ./backend
+          docker build -t stratapulse-frontend:${{ github.sha }} ./frontend
